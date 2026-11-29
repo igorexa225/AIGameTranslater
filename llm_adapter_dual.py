@@ -1269,8 +1269,61 @@ def extract_en_from_image(region_png_b64: str, cfg: LLMConfig) -> str:
         # Успех
         print(f"[DUAL][OCR] {len(out)} chars in {dt:.0f} ms, text = {repr(out[:200])}")
         return out
-        
+
     return ""
+
+
+# Вопрос о поле говорящего по кадру игры. Проверено 2026-11-23 на E4B: 90 ответов из 90 верные
+# (одиночные персонажи, двое с затемнённым молчащим, смазанные кадры, арт). Вопрос «кто говорит —
+# слева или справа?» модель проваливала: подсветку она учитывает, только когда спрашивают про пол
+# того, кто в фокусе.
+_GENDER_PROMPT = (
+    "Look at the character in this image. If several characters are shown, look only at the one "
+    "who is in focus (the others are dimmed or darker). If no single character is clearly in focus, "
+    "answer unknown. Is that character male or female? "
+    'Answer ONLY with JSON: {"gender": "male|female|unknown"}'
+)
+
+
+def is_unknown_speaker(name_line: str | None) -> bool:
+    """Имя говорящего скрыто игрой: «?», «??», «???» (в том числе полноширинные)."""
+    return bool(name_line) and re.fullmatch(r"[?？\s]+", name_line) is not None
+
+
+def guess_speaker_gender(frame_jpeg_b64: str, cfg: LLMConfig) -> str | None:
+    """Кадр окна игры -> 'M' / 'F' / None (модель не уверена или не ответила).
+    Идёт на модель распознавания. Без системного промпта нарочно: с промптом распознавания
+    («только переписывай текст») E4B путала пол в сцене с двумя персонажами (15 из 18 против 18 из 18).
+    В режиме «Одна модель» запрос может занять слот переводчика; его длинный промпт сервер
+    держит в оперативной памяти (--cache-ram) и возвращает без пересчёта."""
+    payload = {
+        "model": cfg.model,
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{frame_jpeg_b64}"}},
+                {"type": "text", "text": _GENDER_PROMPT},
+            ]},
+        ],
+        "temperature": 0.1,
+        "max_tokens": 20,
+        "cache_prompt": True,
+        "enable_thinking": False,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    t0 = time.perf_counter()
+    try:
+        r = _SESSION.post(cfg.server.rstrip("/") + "/v1/chat/completions", json=payload, timeout=cfg.timeout_s)
+    except requests.RequestException as e:
+        print(f"[DUAL][GENDER] ошибка связи с моделью распознавания: {e} — перевожу без подсказки пола")
+        return None
+    dt = (time.perf_counter() - t0) * 1000.0
+    if r.status_code != 200:
+        print(f"[DUAL][GENDER] http {r.status_code} за {dt:.0f} мс: {(r.text or '')[:180]} — перевожу без подсказки пола")
+        return None
+    out = (r.json().get("choices", [{}])[0].get("message", {}).get("content") or "").strip().lower()
+    g = "F" if "female" in out else "M" if "male" in out else None
+    print(f"[DUAL][GENDER] имя скрыто, пол по кадру: {g or 'не понятно'} ({out[:40]!r}, {dt:.0f} мс)")
+    return g
 
 # Сколько символов перевода ждём, прежде чем начать показывать его по мере генерации.
 # За это время в ответе успевает появиться всё, что чистится в начале: эхо служебных тегов,
@@ -1364,8 +1417,10 @@ def _read_stream(resp, on_raw, deadline: float) -> tuple[str, dict]:
     return raw.strip(), meta
 
 
-def translate_en_to_ru_text(en_text: str, cfg: LLMConfig, on_partial=None) -> str:
+def translate_en_to_ru_text(en_text: str, cfg: LLMConfig, on_partial=None, guess_gender=None) -> str:
     """Вызов на сервер перевода: EN -> RU (текст -> текст).
+    guess_gender — если передан, функция без аргументов -> 'M' / 'F' / None; зовётся только
+    когда имя говорящего скрыто («??») и пол не известен из «Имён и терминов».
     on_partial — если передан, ответ читается по мере генерации, и в on_partial(текст)
     уходит уже очищенный черновик перевода. Итог всё равно проходит все проверки ниже
     и возвращается как обычно; он может отличаться от последнего черновика."""
@@ -1475,6 +1530,11 @@ def translate_en_to_ru_text(en_text: str, cfg: LLMConfig, on_partial=None) -> st
         
         # Если штатный тег пола пуст, но мы нашли его "аварийно" — используем аварийный
         final_gender = gender_tag or forced_gender
+
+        # Имя скрыто игрой («??»): пол спрашиваем у модели распознавания по кадру сцены.
+        # Только для «??»: под незнакомым именем часто говорит герой, которого нет на экране.
+        if final_gender is None and guess_gender is not None and is_unknown_speaker(name_line):
+            final_gender = guess_gender()
 
         # --- ИНСТРУКЦИЯ ДЛЯ ГРАММАТИЧЕСКОГО РОДА ---
         special_instruction = ""

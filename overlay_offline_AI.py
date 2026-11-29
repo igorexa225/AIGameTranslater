@@ -7,13 +7,14 @@ import cv2
 from difflib import SequenceMatcher
 
 from PySide6.QtCore import (Qt, QRect, QPoint, QTimer, QEvent, QThread, Signal, QAbstractNativeEventFilter, QSize)
-from PySide6.QtGui  import (QPainter, QColor, QPen, QFont, QKeySequence, QShortcut, QGuiApplication, QImage, QIcon)
+from PySide6.QtGui  import (QPainter, QColor, QPen, QFont, QKeySequence, QShortcut, QGuiApplication, QImage, QIcon,
+                            QCursor)
 from PySide6.QtWidgets import (QApplication, QWidget, QMessageBox, QDialog,
     QLabel, QPushButton, QComboBox, QCheckBox, QLineEdit, QSpinBox, QDoubleSpinBox,
     QFontComboBox, QFileDialog, QPlainTextEdit, QHBoxLayout, QVBoxLayout, QFormLayout,
     QGroupBox, QScrollArea, QTreeWidget, QTreeWidgetItem, QProgressBar, QHeaderView,
     QSlider, QStackedWidget, QToolButton, QFrame, QKeySequenceEdit,
-    QProgressDialog, QSystemTrayIcon, QMenu)
+    QProgressDialog, QSystemTrayIcon, QMenu, QToolTip)
 
 import win32con, win32gui, win32ui, win32api, win32process
 import ctypes.wintypes as wt
@@ -107,7 +108,17 @@ def _resolve_easyocr_gpu() -> bool:
         return False
 
 
+_EASYOCR_INIT_LOCK = threading.Lock()
+
+
 def get_easyocr_reader(lang_code="en"):
+    """Общий EasyOCR-ридер. Его просят сразу несколько потоков (диалоговые области и
+    области-документы), и без замка при запуске каждый поднимал бы свою копию на видеокарте."""
+    with _EASYOCR_INIT_LOCK:
+        return _get_easyocr_reader(lang_code)
+
+
+def _get_easyocr_reader(lang_code="en"):
     """Ленивое создание EasyOCR-ридера с поддержкой переключения языков."""
     global _easyocr_reader, _current_ocr_lang, _current_ocr_gpu
     if not _EASYOCR_AVAILABLE:
@@ -265,7 +276,7 @@ def _save_prefs(d: dict):
 
 # Версия приложения. Держим ОДНОЙ константой: раньше она была зашита в HTML
 # на странице «Информация», и при выпуске о ней забывали.
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.0.6"
 
 # llama.cpp server — ищем EXE и в models\lmm\llama.cpp, и в models\llm\llama.cpp
 SERVER_CANDIDATES = [
@@ -290,6 +301,7 @@ try:
         LLMConfig as LLMConfigDual,
         extract_en_from_image,
         translate_en_to_ru_text,
+        guess_speaker_gender,
         preload_prompt_cache_ocr,
         preload_prompt_cache_tr,
         reset_tr_system_cache,
@@ -878,12 +890,14 @@ def detect_text_boxes(frame_bgr: np.ndarray, lang_code: str = "en") -> list[tupl
             used_rgb = rgb
             inv_scale = 1.0
 
-        # detail=1 -> bbox + text + conf, paragraph=False -> отдельные строки
-        results = reader.readtext(
-            used_rgb,
-            detail=1,
-            paragraph=False,
-        )
+        # detail=1 -> bbox + text + conf, paragraph=False -> отдельные строки.
+        # Ридер общий с областями-документами, они читают из своих потоков — по очереди.
+        with fullscreen_overlay.OCR_LOCK:
+            results = reader.readtext(
+                used_rgb,
+                detail=1,
+                paragraph=False,
+            )
 
         boxes: list[tuple[int, int, int, int, str]] = []
         # отсечём совсем мелкий шум: ~0.3% площади региона
@@ -2030,6 +2044,20 @@ def _capture_window_rgba(hwnd):
     win32gui.DeleteObject(bmp.GetHandle()); saveDC.DeleteDC(); mfcDC.DeleteDC(); win32gui.ReleaseDC(hwnd,hwndDC)
     return img, (left, top, w, h)
 
+def _window_jpeg_b64(hwnd, max_side: int = 768) -> str:
+    """Всё окно игры уменьшенной картинкой — для вопроса «кто в кадре, мужчина или женщина».
+    768 по длинной стороне хватает: пол модель определяла так же верно, а запрос ~300 мс."""
+    full_bgra, _ = _capture_window_rgba(hwnd)
+    img = full_bgra[..., :3]
+    h, w = img.shape[:2]
+    if max(h, w) > max_side:
+        k = max_side / float(max(h, w))
+        img = cv2.resize(img, (int(w * k), int(h * k)), interpolation=cv2.INTER_AREA)
+    ok, enc = cv2.imencode(".jpg", np.ascontiguousarray(img), [cv2.IMWRITE_JPEG_QUALITY, 90])
+    if not ok:
+        raise RuntimeError("не удалось сжать кадр окна игры в JPEG")
+    return base64.b64encode(enc).decode("ascii")
+
 def _grab_from_bound(hwnd, region_px):
     # Optimization: Get RGBA view (no copy) and crop before converting to BGR
     full_rgba, (wx, wy, ww, hh) = _capture_window_rgba(hwnd)
@@ -2104,7 +2132,11 @@ def list_user_windows(self_hwnd:int|None=None):
 class RegionPanel(QWidget):
     def __init__(self, parent_overlay:'Overlay'):
         super().__init__(None)
-        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        # WindowTransparentForInput: панель «прозрачна» для мыши на уровне Windows, клик
+        # проходит в игру. Одного WA_TransparentForMouseEvents мало — он действует только
+        # внутри нашей программы, и большая область перекрывала игру, браузер и всё под ней.
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+                            | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.parent_overlay = parent_overlay
@@ -2292,6 +2324,10 @@ class RegionModel:
     capture_rect: QRect
     selected: bool=False
     split_mode: bool=False
+    # "dialog" — реплики и новеллы: одна панель на всю область (как было всегда);
+    # "document" — записки, таблицы, меню: каждый блок текста переводится отдельно и
+    # перевод встаёт на его место (движок полноэкранного режима внутри рамки)
+    kind: str = "dialog"
 
     typing_speed_cps: int=80
     typing_accum: float = 0.0
@@ -2412,10 +2448,12 @@ class CaptureWorker(QThread):
                         self.overlay.bound_hwnd = None
                         self.msleep(250); continue
 
-                if not self.overlay.regions:
+                # Области-документы читает свой обработчик (Overlay._start_doc_layers)
+                dialog_idx = [i for i, rg in enumerate(self.overlay.regions) if rg.kind != "document"]
+                if not dialog_idx:
                     self.msleep(self.interval_ms); continue
 
-                idx = self._rr % len(self.overlay.regions); self._rr += 1
+                idx = dialog_idx[self._rr % len(dialog_idx)]; self._rr += 1
                 r = self.overlay.regions[idx]
 
                 now = time.perf_counter()
@@ -2687,6 +2725,9 @@ class CaptureWorker(QThread):
                 if mode_idx == 1 or mode_idx == 2:
                     if getattr(self.overlay, "dual_mode", False) and LLMConfigDual:
                         en = extract_en_from_image(reg_b64, self.overlay.ocr_cfg_dual)
+                        _tr = getattr(self.overlay, "transcript", None)
+                        if en and _tr is not None:
+                            _tr.add(en)
                 else:
                     # В режиме SOLO нейросеть делает всё сразу. Но говорящего и его пол
                     # мы уже знаем из боксов EasyOCR — подкладываем их модели, вместо
@@ -2863,6 +2904,10 @@ class CaptureWorker(QThread):
 
                 # 3. ВЫЗОВ ПЕРЕВОДЧИКА (Только если need_translate = True)
                 _stream_last = [None]      # последний черновик, показанный на экране
+                # «Только записывать»: перевод не нужен, а пока он идёт (1–2 с на большой модели),
+                # автолистание успевает сменить реплику, и полный её вариант не читается
+                if getattr(self.overlay, "transcript_only", False):
+                    need_translate = False
                 if need_translate and (mode_idx == 1 or mode_idx == 2) and en:
                     if mode_idx == 1: # DUAL
                         _on_partial = None
@@ -2874,7 +2919,13 @@ class CaptureWorker(QThread):
                                     _apply_boxes()
                                     _stream_last[0] = part
                                     self.textReady.emit(_idx, part)
-                        ru = translate_en_to_ru_text(en, self.overlay.tr_cfg_dual, on_partial=_on_partial)
+                        _guess = None
+                        if getattr(self.overlay, "guess_gender", False) and self.overlay.bound_hwnd:
+                            # Имя скрыто («??») — пол говорящего по кадру игры (галочка в «Кастомизации»)
+                            def _guess(_hwnd=self.overlay.bound_hwnd):
+                                return guess_speaker_gender(_window_jpeg_b64(_hwnd), self.overlay.ocr_cfg_dual)
+                        ru = translate_en_to_ru_text(en, self.overlay.tr_cfg_dual, on_partial=_on_partial,
+                                                     guess_gender=_guess)
 
                     elif mode_idx == 2: # ONLINE
                         # --- УЛУЧШЕНИЕ: Отделяем имя, чтобы Гугл его не испортил ---
@@ -3030,9 +3081,37 @@ HOTKEY_ACTIONS = [
     (9,  "lag_up",          "Лаг превью +",                "Alt+]"),
     (10, "lag_down",        "Лаг превью -",                "Alt+["),
     (11, "quit_to_config",  "Выход в настройки",           "Pause"),
+]  + [
+    # Шаблоны областей: Num+1 … Num+9 меняют набор областей прямо во время перевода
+    (11 + n, f"preset_{n}", f"Шаблон областей {n}", f"Num+{n}") for n in range(1, 10)
 ]
 
 HOTKEYS = {key: default for _hid, key, _label, default in HOTKEY_ACTIONS}
+
+# Шаблоны областей: {"1": {"regions": [как в dump_regions_for_prefs], "saved": "23.11 14:05"}, …}.
+# Отдельный файл в config — в сборку и архивы не попадает, переживает обновление программы.
+PRESETS_PATH = BASE_DIR / "config" / "region_presets.json"
+PRESET_SLOTS = 9
+
+
+def load_region_presets() -> dict:
+    if not PRESETS_PATH.exists():
+        return {}
+    return json.loads(PRESETS_PATH.read_text(encoding="utf-8"))
+
+
+def save_region_presets(presets: dict) -> None:
+    PRESETS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = PRESETS_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(presets, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(PRESETS_PATH)
+
+
+def preset_caption(slot: int, presets: dict) -> str:
+    p = presets.get(str(slot))
+    if not p:
+        return f"Шаблон {slot} — пусто"
+    return f"Шаблон {slot} — областей: {len(p.get('regions', []))}, сохранён {p.get('saved', '?')}"
 
 # Qt отдаёт свои коды клавиш, RegisterHotKey ждёт виртуальные коды Windows.
 # Буквы и цифры совпадают один в один, остальное — таблицей.
@@ -3106,6 +3185,9 @@ def parse_hotkey(seq_text: str):
 
     if key < 0x110000 and chr(key) in _CYR_KEYS:
         key = ord(_CYR_KEYS[chr(key)])                  # русская буква -> клавиша под ней
+    QT_KEYPAD = 0x20000000
+    if mods_qt & QT_KEYPAD and 0x30 <= key <= 0x39:     # Num+1 — цифровой блок, а не верхний ряд
+        return mods, 0x60 + (key - 0x30)                # VK_NUMPAD0..VK_NUMPAD9
     if 0x41 <= key <= 0x5A or 0x30 <= key <= 0x39:      # A-Z, 0-9
         vk = key
     elif 0x01000030 <= key <= 0x01000047:               # F1..F24
@@ -3152,6 +3234,7 @@ class HotkeyFilter(QAbstractNativeEventFilter):
             elif hid==9: self.overlay.change_preview_lag(+2)
             elif hid==10:self.overlay.change_preview_lag(-2)
             elif hid==11:self.overlay.quit_to_config()
+            elif 12 <= hid <= 20: self.overlay.apply_preset(hid - 11)
             return True,0
         return False,0
 
@@ -3211,6 +3294,7 @@ class Overlay(QWidget):
         self.draw_over_original = DRAW_OVER_ORIGINAL
 
         self.worker=None
+        self._doc_layers = []      # слои панелек областей-документов (_start_doc_layers)
         if start_worker_immediately:
             self.start_worker()
 
@@ -3232,7 +3316,13 @@ class Overlay(QWidget):
         self._hk=HotkeyFilter(self, on_quit=on_quit)
         QApplication.instance().installNativeEventFilter(self._hk)
 
-        self.resize(scr.width(),scr.height()); self.move(scr.x(),scr.y())
+        # Оверлей растянут на ВСЕ мониторы. Раньше он закрывал только основной, и рамка,
+        # утащенная на соседний монитор, переставала рисоваться и ловить мышь. Координаты
+        # областей — экранные; левый и верхний мониторы дают отрицательные, поэтому рисование
+        # и мышь сдвигаются на _origin (левый верхний угол всего рабочего стола).
+        virt = QGuiApplication.primaryScreen().virtualGeometry()
+        self._origin = QPoint(virt.x(), virt.y())
+        self.setGeometry(virt)
 
     def dump_regions_for_prefs(self):
         out = []
@@ -3242,6 +3332,7 @@ class Overlay(QWidget):
                 "capture_rect": [r.capture_rect.x(), r.capture_rect.y(), r.capture_rect.width(), r.capture_rect.height()],
                 "split_mode": bool(r.split_mode),
                 "typing_speed_cps": int(getattr(r, "typing_speed_cps", 80)),
+                "kind": r.kind,
             })
         return out
 
@@ -3272,13 +3363,17 @@ class Overlay(QWidget):
         # Область из настроек могла быть сохранена на другом мониторе или при другом
         # разрешении (например, настройки достались от чужого ПК). Если она не попадает
         # на экран — ставим по центру, иначе её не видно и не достать мышью.
-        area = self.rect()
+        area = QGuiApplication.primaryScreen().availableGeometry()
         def _visible(x, y, w, h) -> bool:
-            if area.width() < 200:      # размер оверлея ещё не задан — судить не по чему
-                return True
-            i = area.intersected(QRect(x, y, w, h))
-            return i.width() >= 60 and i.height() >= 30
+            for scr_ in QGuiApplication.screens():      # хватит, что видна на любом мониторе
+                i = scr_.geometry().intersected(QRect(x, y, w, h))
+                if i.width() >= 60 and i.height() >= 30:
+                    return True
+            return False
 
+        # Новый набор собирается отдельно и подменяется целиком: шаблон можно включить посреди
+        # перевода, и поток захвата не должен увидеть наполовину собранный список
+        new_regions = []
         for it in lst:
             dx, dy, dw, dh = it.get("display_rect", [0, 0, 900, 220])
             cx, cy, cw, ch = it.get("capture_rect", [dx, dy, dw, dh])
@@ -3286,20 +3381,22 @@ class Overlay(QWidget):
                 print(f"[UI] область из настроек за пределами экрана "
                       f"(показ {dx},{dy} {dw}x{dh}; захват {cx},{cy} {cw}x{ch}) — ставлю по центру")
                 dw, dh = min(900, area.width()), min(220, area.height())
-                dx, dy = (area.width() - dw) // 2, (area.height() - dh) // 2
+                dx, dy = area.x() + (area.width() - dw) // 2, area.y() + (area.height() - dh) // 2
                 cx, cy, cw, ch = dx, dy, dw, dh
             split = bool(it.get("split_mode", False))
             spd   = int(it.get("typing_speed_cps", 80))
+            kind = "document" if it.get("kind") == "document" else "dialog"
             rm = RegionModel(QRect(dx, dy, dw, dh), QRect(cx, cy, cw, ch),
-                        selected=False, split_mode=split, typing_speed_cps=spd)
+                        selected=False, split_mode=split, typing_speed_cps=spd, kind=kind)
             rm.panel = RegionPanel(self)
             rm.panel.set_geometry(rm.display_rect)
             rm.panel.show()
             rm.panel.apply_acrylic()
-            self.regions.append(rm)
+            new_regions.append(rm)
 
-        if self.regions:
-            self.regions[-1].selected = True
+        if new_regions:
+            new_regions[-1].selected = True
+        self.regions = new_regions
         self.update()
     
     def start_worker(self):
@@ -3307,9 +3404,70 @@ class Overlay(QWidget):
             self.worker=CaptureWorker(self, interval_ms=50)
             self.worker.textReady.connect(self.on_text_ready)
             self.worker.start()
+        self._start_doc_layers()
+
+    # ---- области-документы ----
+    def _start_doc_layers(self):
+        """Для каждой области-документа — свой слой панелек и обработчик полноэкранного режима,
+        который ищет блоки текста только внутри рамки. Настройки (модель, язык, шрифт, фон)
+        те же, что у обычного перевода; их выставляет ConfigWindow._start перед запуском."""
+        self._stop_doc_layers()
+        hwnd = self.bound_hwnd
+        if not hwnd:
+            return
+        try:
+            scale = (user32.GetDpiForWindow(int(hwnd)) or 96) / 96.0
+        except Exception as e:
+            print("[DOC] не узнал масштаб окна игры, беру 100%:", e)
+            scale = 1.0
+        vis = getattr(self, "doc_visual", {}) or {}
+        for r in self.regions:
+            if r.kind != "document":
+                continue
+            layer = fullscreen_overlay.FullscreenOverlay(host_mode=True)
+            layer.llm_cfg = llm_cfg
+            layer.ocr_cfg_dual = getattr(self, "ocr_cfg_dual", None)
+            layer.tr_cfg_dual = getattr(self, "tr_cfg_dual", None)
+            layer.source_lang = getattr(self, "source_lang", "en")
+            layer.work_mode_idx = getattr(self, "work_mode_idx", 0)
+            layer.capture_fps = float(MAX_OCR_FPS)
+            layer.ocr_reader_factory = get_easyocr_reader
+            layer.parallel = 2      # лишние запросы подождут в очереди сервера; слоты не меняем
+            layer.dpr = scale
+            layer.bound_hwnd = hwnd
+            layer.font_family = getattr(self, "font_family", "Segoe UI")
+            layer.font_size = int(getattr(self, "font_size", 20))
+            layer.font_bold = bool(getattr(self, "font_bold", False))
+            for k in ("bg_mode", "bg_alpha", "box_bg_mode", "box_bg_alpha"):
+                if k in vis:
+                    setattr(layer, k, vis[k])
+            # рамка области — в физических пикселях, как у обычного захвата
+            layer.clip = (lambda rg=r: _logical_to_physical(
+                rg.capture_rect if rg.split_mode else rg.display_rect, self))
+            if r.panel:
+                r.panel.hide()      # панель «диалога» документу не нужна, перевод — на панельках слоя
+            layer.start_worker()    # сам слой не показываем: панельки — отдельные окна
+            self._doc_layers.append(layer)
+            print(f"[DOC] область-документ {r.display_rect.x()},{r.display_rect.y()} "
+                  f"{r.display_rect.width()}x{r.display_rect.height()}: перевод по блокам")
+
+    def _stop_doc_layers(self):
+        for layer in getattr(self, "_doc_layers", []):
+            layer.stop_worker()
+            layer.close()
+            layer.deleteLater()
+        self._doc_layers = []
+        for r in self.regions:
+            if r.kind == "document" and r.panel and self.enabled_overlay:
+                r.panel.show()
+
+    def _doc_layers_visible(self, on: bool):
+        for layer in getattr(self, "_doc_layers", []):
+            layer.set_paused(not on)
 
     def stop_worker(self):
         """Корректно останавливаем поток захвата, чтобы не ловить QThread crash."""
+        self._stop_doc_layers()
         w = self.worker
         if w is None:
             return
@@ -3340,6 +3498,7 @@ class Overlay(QWidget):
         hint = (not self.edit_mode) and time.time() < getattr(self, "hint_until", 0.0)
         if not self.edit_mode and not hint: return
         p=QPainter(self); p.setRenderHint(QPainter.Antialiasing,True)
+        p.translate(-self._origin)          # рисуем в экранных координатах
         if hint:
             for r in self.regions:
                 rect = r.capture_rect if r.split_mode else r.display_rect
@@ -3349,10 +3508,31 @@ class Overlay(QWidget):
                 p.fillRect(tip, QColor(0,0,0,170))
                 p.setPen(QColor(255,255,255)); p.setFont(QFont("Segoe UI",10))
                 p.drawText(tip.adjusted(6,0,0,0), Qt.AlignLeft|Qt.AlignVCenter,
-                           "Область перевода: текст игры должен попадать в эту рамку")
+                           getattr(self, "hint_text", "")
+                           or "Область перевода: текст игры должен попадать в эту рамку")
             return
+        # Почти невидимая полоса вдоль линии рамки и квадраты углов. Окно оверлея прозрачное, а
+        # Windows отдаёт клик окну только там, где у него непрозрачный пиксель: раньше рамку можно
+        # было схватить лишь ровно за линию в пару пикселей — «раз через раз». Внутри области
+        # ничего не рисуем: туда клик всегда уходит в игру.
+        band = self._frame_band()
+        corner = max(HANDLE, 2 * band)
+        catch = QColor(0, 0, 0, 1)
         for r in self.regions:
-            pen=QPen(QColor(0,200,255,230) if r.selected else QColor(255,255,255,120))
+            for rect in ([r.display_rect, r.capture_rect] if r.split_mode else [r.display_rect]):
+                l, t, rr, b = rect.left(), rect.top(), rect.right(), rect.bottom()
+                p.fillRect(QRect(l - band, t - band, rect.width() + 2 * band, 2 * band), catch)   # верх
+                p.fillRect(QRect(l - band, b - band, rect.width() + 2 * band, 2 * band), catch)   # низ
+                p.fillRect(QRect(l - band, t + band, 2 * band, rect.height() - 2 * band), catch)  # лево
+                p.fillRect(QRect(rr - band, t + band, 2 * band, rect.height() - 2 * band), catch) # право
+                for cx, cy in ((l, t), (rr, t), (l, b), (rr, b)):                                 # углы
+                    p.fillRect(QRect(cx - corner, cy - corner, 2 * corner, 2 * corner), catch)
+        for r in self.regions:
+            doc = r.kind == "document"
+            if r.selected:
+                pen = QPen(QColor(80,220,120,230) if doc else QColor(0,200,255,230))
+            else:
+                pen = QPen(QColor(120,220,150,140) if doc else QColor(255,255,255,120))
             pen.setWidth(int(getattr(self, "border_w", BORDER_WIDTH)))
             p.setPen(pen)
             p.drawRect(r.display_rect); self._handles(p, r.display_rect, QColor(0,200,255,230))
@@ -3365,8 +3545,9 @@ class Overlay(QWidget):
             p.fillRect(tip, QColor(0,0,0,110))
             p.setPen(QColor(255,255,255)); p.setFont(QFont("Segoe UI",10))
             m = "[CAPTURE]" if (self.edit_target=='capture' and r.split_mode) else "[DISPLAY]"
+            kind = "ДОКУМЕНТ" if doc else "ДИАЛОГ"
             p.drawText(tip, Qt.AlignLeft|Qt.AlignVCenter,
-                       f"{m}  Скорость: {r.typing_speed_cps} | (Alt+↑/↓, Alt+[ ]) | Alt+D — split | Alt+G — переключить | Pause — выход в настройки")
+                       f"{m} {kind} (правый клик — сменить)  Скорость: {r.typing_speed_cps} | (Alt+↑/↓, Alt+[ ]) | Alt+D — split | Alt+G — переключить | Pause — выход в настройки")
 
     def _active_rect(self, r):
         return r.capture_rect if (self.edit_target == 'capture' and r.split_mode) else r.display_rect
@@ -3382,17 +3563,28 @@ class Overlay(QWidget):
                 r.panel.sync_text(r.display_text)
 
     def _hit_handle(self, rect: QRect, pos: QPoint):
-        hs = HANDLE
-        tl = QRect(rect.left()-hs//2,  rect.top()-hs//2,    hs, hs)
-        tr = QRect(rect.right()-hs//2, rect.top()-hs//2,    hs, hs)
-        bl = QRect(rect.left()-hs//2,  rect.bottom()-hs//2, hs, hs)
-        br = QRect(rect.right()-hs//2, rect.bottom()-hs//2, hs, hs)
-        if tl.contains(pos): return "tl"
-        if tr.contains(pos): return "tr"
-        if bl.contains(pos): return "bl"
-        if br.contains(pos): return "br"
-        if rect.contains(pos): return "move"
-        return None
+        """Что делает нажатие в этой точке: угол (tl/tr/bl/br) тянет рамку, линия рамки двигает
+        её, внутри области — ничего (клик уходит в игру: область всегда прозрачна для мыши).
+        Линия ловит клик полосой _frame_band() по обе стороны, углы — квадратом побольше."""
+        band = self._frame_band()
+        corner = max(HANDLE, 2 * band)
+        x, y = pos.x(), pos.y()
+        l, r, t, b = rect.left(), rect.right(), rect.top(), rect.bottom()
+        if not (l - band <= x <= r + band and t - band <= y <= b + band):
+            return None
+        on_frame = min(abs(x - l), abs(x - r), abs(y - t), abs(y - b)) <= band
+        in_l, in_r = abs(x - l) <= corner, abs(x - r) <= corner
+        in_t, in_b = abs(y - t) <= corner, abs(y - b) <= corner
+        if in_t and in_l: return "tl"
+        if in_t and in_r: return "tr"
+        if in_b and in_l: return "bl"
+        if in_b and in_r: return "br"
+        return "move" if on_frame else None
+
+    @staticmethod
+    def _frame_band() -> int:
+        """Ширина полосы вокруг линии рамки, которая ловит мышь (в каждую сторону)."""
+        return max(HANDLE // 2, 8)
 
     def _update_cursor(self, pos: QPoint):
         for r in reversed(self.regions):
@@ -3405,10 +3597,95 @@ class Overlay(QWidget):
                 self.setCursor(Qt.SizeAllCursor);   return
         self.setCursor(Qt.ArrowCursor)
 
+    # ---- шаблоны областей ----
+    def save_preset(self, slot: int):
+        """Текущий набор областей — в шаблон с этим номером (перезаписывает)."""
+        presets = load_region_presets()
+        presets[str(slot)] = {"regions": self.dump_regions_for_prefs(),
+                              "saved": datetime.now().strftime("%d.%m %H:%M")}
+        save_region_presets(presets)
+        print(f"[PRESET] шаблон {slot} сохранён: областей {len(self.regions)}")
+        self.flash(f"Шаблон {slot} сохранён (областей: {len(self.regions)})")
+
+    def apply_preset(self, slot: int):
+        """Заменяет все области областями шаблона — и в режиме правки, и посреди перевода."""
+        p = load_region_presets().get(str(slot))
+        if not p or not p.get("regions"):
+            print(f"[PRESET] шаблон {slot} пуст")
+            self.flash(f"Шаблон {slot} пуст — сохраните его: правый клик по рамке в режиме правки")
+            return
+        running = self.worker is not None
+        if running:
+            self._stop_doc_layers()
+        self.load_regions_from_prefs(p["regions"])
+        for r in self.regions:
+            if r.panel:
+                r.panel.setVisible(self.enabled_overlay)
+        if running:
+            self._start_doc_layers()
+            self._doc_layers_visible(self.enabled_overlay and not self.edit_mode)
+        print(f"[PRESET] шаблон {slot}: областей {len(self.regions)}")
+        self.flash(f"Шаблон {slot}")
+
+    def flash(self, text: str, sec: float = 1.6):
+        """Короткая надпись у рамок: в режиме правки — всплывашкой у курсора, во время перевода —
+        пунктиром рамок с подписью (как подсказка при запуске)."""
+        if self.edit_mode:
+            QToolTip.showText(QCursor.pos(), text)
+            return
+        self.hint_text = text
+        self.hint_until = time.time() + sec
+        self.update()
+        QTimer.singleShot(int(sec * 1000) + 100, self.update)
+
+    def _region_menu(self, pos: QPoint, global_pos: QPoint):
+        """Правый клик по области в режиме правки: выбор типа области."""
+        hit = None
+        for r in reversed(self.regions):
+            if r.display_rect.contains(pos) or (r.split_mode and r.capture_rect.contains(pos)):
+                hit = r
+                break
+        if hit is None:
+            return
+        for k in self.regions:
+            k.selected = k is hit
+        menu = QMenu(self)
+        a_dlg = menu.addAction("Диалог — реплики и новеллы: одна панель на всю область")
+        a_doc = menu.addAction("Документ — записки, таблицы, меню: перевод на месте каждого блока")
+        for a, kind in ((a_dlg, "dialog"), (a_doc, "document")):
+            a.setCheckable(True)
+            a.setChecked(hit.kind == kind)
+        menu.addSeparator()
+        sub = menu.addMenu("Сохранить области как шаблон")
+        presets = load_region_presets()
+        save_actions = {}
+        for n in range(1, PRESET_SLOTS + 1):
+            key = HOTKEYS.get(f"preset_{n}") or ""
+            act = sub.addAction(preset_caption(n, presets) + (f"   [{key}]" if key else ""))
+            save_actions[act] = n
+        chosen = menu.exec(global_pos)
+        if chosen is None:
+            return
+        if chosen in save_actions:
+            self.save_preset(save_actions[chosen])
+            return
+        new_kind = "document" if chosen is a_doc else "dialog"
+        if new_kind != hit.kind:
+            hit.kind = new_kind
+            if hit.panel:
+                hit.panel.sync_text("")
+            if self.worker is not None:          # перевод идёт — пересобрать слои документов
+                self._start_doc_layers()
+                self._doc_layers_visible(self.enabled_overlay and not self.edit_mode)
+        self.update()
+
     def mousePressEvent(self, e):
         if not (self.enabled_overlay and self.edit_mode): return
+        if e.button() == Qt.RightButton:
+            self._region_menu(e.position().toPoint() + self._origin, e.globalPosition().toPoint())
+            return
         if e.button() != Qt.LeftButton: return
-        pos = e.position().toPoint()
+        pos = e.position().toPoint() + self._origin     # в экранные координаты
         for i in range(len(self.regions)-1, -1, -1):
             r = self.regions[i]
             hit = self._hit_handle(self._active_rect(r), pos)
@@ -3420,7 +3697,7 @@ class Overlay(QWidget):
                 self.update(); return
 
     def mouseMoveEvent(self, e):
-        pos = e.position().toPoint()
+        pos = e.position().toPoint() + self._origin
         if not (self.enabled_overlay and self.edit_mode):
             return
         if not self._drag:
@@ -3456,7 +3733,7 @@ class Overlay(QWidget):
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.LeftButton and self._drag:
             self._drag = False; self._drag_mode = None; self._drag_idx  = -1
-            self._update_cursor(e.position().toPoint())
+            self._update_cursor(e.position().toPoint() + self._origin)
 
     def _handles(self,p,rect,color):
         hs=HANDLE
@@ -3552,7 +3829,7 @@ class Overlay(QWidget):
 
     def closeEvent(self,e:QEvent):
         hwnd=int(self.winId())
-        for hid in (1,2,3,4,5,6,7,8,9,10,11): ctypes.windll.user32.UnregisterHotKey(hwnd,hid)
+        for hid, *_ in HOTKEY_ACTIONS: ctypes.windll.user32.UnregisterHotKey(hwnd, hid)
         self.stop_worker()
         for r in self.regions:
             try:
@@ -3563,7 +3840,8 @@ class Overlay(QWidget):
     def toggle_overlay(self):
         self.enabled_overlay=not self.enabled_overlay
         for r in self.regions:
-            if r.panel: r.panel.setVisible(self.enabled_overlay)
+            if r.panel: r.panel.setVisible(self.enabled_overlay and not (r.kind == "document" and self._doc_layers))
+        self._doc_layers_visible(self.enabled_overlay and not self.edit_mode)
         self.update()
 
     def toggle_edit_mode(self):
@@ -3579,6 +3857,8 @@ class Overlay(QWidget):
         # пока редактируем область — ставим паузу захвата
         # CaptureWorker.run смотрит на overlay.paused
         self.paused = new_state
+        # переводы документов прячем, чтобы видеть рамки; обработчики документов тоже на паузе
+        self._doc_layers_visible(self.enabled_overlay and not new_state)
 
         # панели всегда прозрачны для мыши, двигаем именно рамку overlay
         for r in self.regions:
@@ -3620,7 +3900,7 @@ class Overlay(QWidget):
             QMessageBox.warning(self,"Привязка окна","Не удалось определить окно под курсором.")
 
     def add_region(self):
-        scr=self.geometry(); w,h=900,220
+        scr=QGuiApplication.primaryScreen().availableGeometry(); w,h=900,220
         x=scr.center().x()-w//2; y=scr.center().y()-h//2
         for r in self.regions: r.selected=False
         r=RegionModel(QRect(x,y,w,h), QRect(x,y,w,h), selected=True)
@@ -4278,6 +4558,54 @@ def stop_all_llama_servers():
         print("[LLM] error stopping second server:", e)
 # ====================== Настроечный GUI ===================
 
+class TranscriptWriter:
+    """Стенограмма: все прочитанные реплики подряд в текстовый файл, без ограничения
+    истории в 40 строк. Нужна, чтобы прогнать сюжет на автолистании, а потом отдать
+    текст нейросети на пересказ.
+    Реплику, которая ещё допечатывалась, программа может прочитать дважды: на полпути
+    и целиком. Тогда в файле остаётся только полный вариант. Повторное чтение той же
+    реплики (в том числе с опечатками распознавания) второй раз не записывается."""
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.lines: list = []            # [(время, текст)]
+        self._lock = threading.Lock()
+        self._flush()
+        print(f"[TRANSCRIPT] реплики пишутся в {self.path}")
+
+    @staticmethod
+    def _key(t: str) -> str:
+        """Скелет строки: только буквы и цифры. Обрывки сравниваются по нему, потому что
+        модель дописывает к недопечатанной реплике то, чего на экране ещё нет: закрывающую
+        скобку ("…shacks of s)") или теряет двоеточие после имени ("Passersby She's…")."""
+        return re.sub(r"[^0-9a-zа-яё]+", "", t.lower())
+
+    def add(self, text: str) -> None:
+        t = " ".join((text or "").split())
+        kt = self._key(t)
+        if not kt:
+            return
+        with self._lock:
+            if self.lines:
+                kp = self._key(self.lines[-1][1])
+                # Прошлое чтение было на полпути — заменяем его полным
+                if len(kp) > 12 and kt.startswith(kp) and len(kt) > len(kp):
+                    self.lines[-1] = (self.lines[-1][0], t)
+                    self._flush()
+                    return
+                # Обрывок того, что уже записано, или та же реплика ещё раз
+                if kp.startswith(kt) or any(
+                        SequenceMatcher(None, kt, self._key(p)).ratio() > 0.9 for _, p in self.lines[-3:]):
+                    return
+            self.lines.append((datetime.now().strftime("%H:%M:%S"), t))
+            self._flush()
+
+    def _flush(self) -> None:
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text("".join(f"[{tm}] {t}\n" for tm, t in self.lines), encoding="utf-8")
+        tmp.replace(self.path)
+
+
 START_HINT_SEC = 8     # сколько секунд после запуска видны подсказка и рамка области
 
 
@@ -4649,6 +4977,19 @@ class ConfigWindow(QWidget):
         fk.addRow("Overlay по боксам:", self.cbOverlayBoxes)
         fk.addRow("Скрыть консоль:", self.cbHideConsole)
         fk.addRow("Память нейросети:", self.cbMemory)
+        self.cbTranscript = QCheckBox("Записывать все реплики в файл (стенограмма)")
+        self.cbTranscript.setToolTip("Каждая прочитанная реплика на языке оригинала дописывается в\n"
+                                     "logs\\transcript_<дата>.txt — без ограничения в 40 строк.\n"
+                                     "Удобно прогнать сюжет на автолистании и отдать текст нейросети на пересказ.\n"
+                                     "Только для DUAL и ONLINE.")
+        fk.addRow(self.cbTranscript)
+        self.cbTranscriptOnly = QCheckBox("Только записывать, без перевода")
+        self.cbTranscriptOnly.setToolTip("Перевод не запрашивается и на экран не выводится — программа только читает\n"
+                                         "реплики и пишет их в стенограмму. Так она успевает за быстрым автолистанием:\n"
+                                         "перевод на большой модели занимает 1–2 с, и реплика за это время сменяется.")
+        self.cbTranscriptOnly.setEnabled(False)
+        self.cbTranscript.toggled.connect(self.cbTranscriptOnly.setEnabled)
+        fk.addRow(self.cbTranscriptOnly)
         fk.addRow("Ручка рамки:", self.spHandle)
         fk.addRow("Фон панели:", self.cbBgMode)
         fk.addRow("Интенсивность фона:", self.spBgAlpha)
@@ -4682,6 +5023,31 @@ class ConfigWindow(QWidget):
         self.btnHkDefaults.clicked.connect(self._reset_hotkeys)
         fhk.addRow("", self.btnHkDefaults)
         formCust.addWidget(gbHk)
+
+        # Шаблоны областей: сохраняются прямо во время работы (правый клик по рамке в режиме
+        # правки), включаются клавишами «Шаблон областей N» выше. Здесь — только просмотр и удаление.
+        gbPr = QGroupBox("Шаблоны областей")
+        vpr = QVBoxLayout(gbPr)
+        _prh = QLabel(
+            "Шаблон — набор областей: где стоят, какого размера и типа. Сохранить: в режиме правки "
+            "правый клик по любой рамке → «Сохранить области как шаблон». Включить: клавиша шаблона "
+            "(по умолчанию цифровой блок, Num 1…9) — области сразу заменятся, даже посреди перевода."
+        )
+        _prh.setWordWrap(True)
+        _prh.setStyleSheet("color: #888;")
+        vpr.addWidget(_prh)
+        self.presetRows = {}
+        for n in range(1, PRESET_SLOTS + 1):
+            row = QHBoxLayout()
+            lbl = QLabel()
+            btn = QPushButton("Удалить")
+            btn.clicked.connect(lambda _=False, n=n: self._delete_preset(n))
+            row.addWidget(lbl, 1)
+            row.addWidget(btn)
+            vpr.addLayout(row)
+            self.presetRows[n] = (lbl, btn)
+        formCust.addWidget(gbPr)
+        self._refresh_presets_ui()
 
         formCust.addStretch()
         scrollCust.setWidget(innerCust)
@@ -4745,6 +5111,12 @@ class ConfigWindow(QWidget):
         # Это про то, как выглядит вывод, а не про модель, — живёт во вкладке «Кастомизация»,
         # сразу после «Overlay по боксам». Видна всегда; действует только в DUAL.
         fk.insertRow(4, self.cbStreamTR)
+        self.cbGuessGender = QCheckBox("Угадывать пол скрытого говорящего («??») по картинке (DUAL)")
+        self.cbGuessGender.setToolTip("Когда игра прячет имя (вместо него «??»), а в русском нужен род\n"
+                                      "(«пришёл» или «пришла»), модель распознавания смотрит на кадр игры\n"
+                                      "и говорит, мужчина или женщина в фокусе. Около 0.3 с, только на таких репликах.\n"
+                                      "Своё имя и имена персонажей лучше вписать в «Имена и термины» с полем «пол:».")
+        fk.insertRow(5, self.cbGuessGender)
 
         self.cbAdvanced = QCheckBox("Расширенные настройки")
         self.cbAdvanced.setChecked(False)
@@ -5013,6 +5385,22 @@ class ConfigWindow(QWidget):
         self._reflow_mode_ui()
         self._init_tray()
     
+    def _refresh_presets_ui(self):
+        presets = load_region_presets()
+        for n, (lbl, btn) in getattr(self, "presetRows", {}).items():
+            key = HOTKEYS.get(f"preset_{n}") or ""
+            lbl.setText(preset_caption(n, presets) + (f"   [{key}]" if key else ""))
+            btn.setEnabled(str(n) in presets)
+
+    def _delete_preset(self, n: int):
+        if QMessageBox.question(self, "Шаблоны областей",
+                                f"Удалить шаблон {n}? Его нельзя будет вернуть.") != QMessageBox.Yes:
+            return
+        presets = load_region_presets()
+        presets.pop(str(n), None)
+        save_region_presets(presets)
+        self._refresh_presets_ui()
+
     def _reset_hotkeys(self):
         """Вернуть сочетания по умолчанию."""
         for _hid, key, _label, default in HOTKEY_ACTIONS:
@@ -5030,6 +5418,7 @@ class ConfigWindow(QWidget):
         ov = getattr(self, "overlay", None)
         if ov is not None:
             ov.register_hotkeys()
+        self._refresh_presets_ui()          # в списке шаблонов подписаны их клавиши
 
     def _collect_hotkeys(self) -> dict:
         """Снять сочетания из полей и предупредить о дублях."""
@@ -5400,6 +5789,7 @@ class ConfigWindow(QWidget):
             _single = True
         self.cbSingle.setChecked(_single)
         self.cbStreamTR.setChecked(bool(p.get("stream_translation", True)))
+        self.cbGuessGender.setChecked(bool(p.get("guess_hidden_gender", True)))
         self.spTemp2.setValue(float(p.get("dual_tr_temp",      p.get("temp", 0.2))))
         self._tr_prompt_override = p.get("dual_tr_system_override","")
         # константы
@@ -5413,6 +5803,8 @@ class ConfigWindow(QWidget):
         _toggle_console(hide_c)
 
         self.cbMemory.setChecked(bool(p.get("memory_enabled", True)))
+        self.cbTranscript.setChecked(bool(p.get("transcript", False)))
+        self.cbTranscriptOnly.setChecked(bool(p.get("transcript_only", False)))
         if set_memory_enabled is not None:
             try:
                 set_memory_enabled(self.cbMemory.isChecked())
@@ -5558,10 +5950,13 @@ class ConfigWindow(QWidget):
             "advanced_settings": bool(self.cbAdvanced.isChecked()),
             "dual_single_model": bool(self.cbSingle.isChecked()),
             "stream_translation": bool(self.cbStreamTR.isChecked()),
+            "guess_hidden_gender": bool(self.cbGuessGender.isChecked()),
             "dual_ocr_timeout_s": float(self.spTO1.value()),
             "draw_over_original": bool(self.cbOverlayBoxes.isChecked()),
             "hide_console": bool(self.cbHideConsole.isChecked()),
             "memory_enabled": bool(self.cbMemory.isChecked()),
+            "transcript": bool(self.cbTranscript.isChecked()),
+            "transcript_only": bool(self.cbTranscriptOnly.isChecked()),
             "handle": int(self.spHandle.value()),
             "bg_mode": self.cbBgMode.currentData(),
             "bg_alpha": int(round(max(1, min(10, self.spBgAlpha.value())) / 10.0 * 255)),
@@ -5661,6 +6056,7 @@ class ConfigWindow(QWidget):
         self.showNormal()
         self.activateWindow()
         self._fill_windows()
+        self._refresh_presets_ui()          # шаблоны могли сохранить, пока шёл перевод
 
     def _fill_windows(self):
         self.cbWindow.clear(); self._hwnd_map = {}
@@ -5935,9 +6331,15 @@ class ConfigWindow(QWidget):
         key = "Pause" if fullscreen else (HOTKEYS.get("quit_to_config") or "Pause")
         text = (f"Перевод запущен.  Вернуться в настройки — клавиша {key}\n"
                 "или значок программы возле часов.")
+        tr = None if fullscreen else getattr(self.overlay, "transcript", None)
+        if tr is not None:
+            text += f"\nРеплики записываются в logs\\{tr.path.name}"
+            if getattr(self.overlay, "transcript_only", False):
+                text += "\nПеревод выключен: только запись"
         if not fullscreen:
             edit = HOTKEYS.get("toggle_edit") or "Alt+="
             text += f"\nПередвинуть область перевода — {edit}."
+            self.overlay.hint_text = ""          # обычная подпись, а не от шаблона
             self.overlay.hint_until = time.time() + START_HINT_SEC
             self.overlay.update()
             QTimer.singleShot(int(START_HINT_SEC * 1000) + 100, self.overlay.update)
@@ -5990,6 +6392,12 @@ class ConfigWindow(QWidget):
         self.overlay.en_canon_hits = EN_CANON_HITS
         self.overlay.smart_name_removal = bool(self.cbSmartNameRemoval.isChecked())
         self.overlay.stream_tr = bool(self.cbStreamTR.isChecked())
+        self.overlay.guess_gender = bool(self.cbGuessGender.isChecked())
+        # Новый файл стенограммы на каждый запуск перевода
+        self.overlay.transcript = (
+            TranscriptWriter(BASE_DIR / "logs" / f"transcript_{datetime.now():%Y-%m-%d_%H-%M-%S}.txt")
+            if self.cbTranscript.isChecked() else None)
+        self.overlay.transcript_only = self.cbTranscript.isChecked() and self.cbTranscriptOnly.isChecked()
         self.overlay.draw_over_original = bool(self.cbOverlayBoxes.isChecked())
 
         # применим лор
@@ -6219,6 +6627,13 @@ class ConfigWindow(QWidget):
         self.overlay.font_size   = int(self.fontSize.value())
         self.overlay.font_bold   = bool(self.fontBold.isChecked())
         if hwnd: self.overlay.bound_hwnd = hwnd
+        # фон панелек областей-документов — как в полноэкранном режиме (_start_fullscreen)
+        self.overlay.doc_visual = {
+            "bg_mode": self.cbBgMode.currentData(),
+            "bg_alpha": int(round(max(1, min(10, self.spBgAlpha.value())) / 10.0 * 255)),
+            "box_bg_mode": self.cbBoxBgMode.currentData(),
+            "box_bg_alpha": int(round(max(1, min(10, self.spBoxBgAlpha.value())) / 10.0 * 255)),
+        }
 
         # запускаем воркер и скрываем режим правки
         self.overlay.start_worker()

@@ -1,7 +1,7 @@
 # fullscreen_overlay.py — Полностью переписанный модуль полноэкранного перевода
 # Принцип: Максимальная изоляция от основной логики, стабильность, отсутствие вылетов.
 
-import sys, time, ctypes, base64, re
+import sys, time, ctypes, base64, re, threading
 from pathlib import Path
 from typing import Optional, List, Dict
 import numpy as np
@@ -221,7 +221,9 @@ class TextPanel(QWidget):
             base = max(11, min(200, int(self.line_h * 0.8)))
         else:
             base = max(11, int(self.font_size * 1.33))      # размера оригинала нет — берём из настроек
-        min_px = max(11, int(base * 0.6))
+        # Русский перевод длиннее английского; в узких колонках газет и записок лучше мельче
+        # шрифт, чем панелька, налезающая на соседнюю строку или колонку
+        min_px = max(10, int(base * 0.5))
         box_w = max(40, self.ocr_w)
         wrap_w = box_w - 2 * self.PAD_X
         one_line = self.line_h <= 0 or self.ocr_h < 1.6 * self.line_h
@@ -238,8 +240,11 @@ class TextPanel(QWidget):
 
         fm = QFontMetrics(self._font(min_px))
         if one_line:
-            # одна строка: сначала расширяемся вправо (до 1000px), потом переносим
-            box_w = min(1000, max(box_w, fm.horizontalAdvance(self.text) + 2 * self.PAD_X))
+            # одна строка: сначала немного расширяемся вправо, потом переносим. Раньше панелька
+            # раздувалась до 1000px и в газете залезала на соседнюю колонку; короткой надписи
+            # (кнопке) по-прежнему можно вырасти до 200px
+            cap = max(int(box_w * 1.25), 200)
+            box_w = min(cap, max(box_w, fm.horizontalAdvance(self.text) + 2 * self.PAD_X))
         r = fm.boundingRect(0, 0, box_w - 2 * self.PAD_X, 10000, flags, self.text)
         return min_px, box_w, max(self.ocr_h, r.height() + 2 * self.PAD_Y)
 
@@ -291,28 +296,52 @@ _FS_LANG = {"en": "English", "ja": "Japanese", "ch_sim": "Chinese", "ko": "Korea
 _RE_FS_TAGS = re.compile(r"(?:<\|.*?\|>|</?s>|<end_of_turn>|<start_of_turn>)", re.I)
 
 
-def translate_block_image(b64_png: str, server: str, lang: str = "en", timeout_s: float = 20.0) -> str:
-    """Картинка одного блока -> русский перевод одним запросом. Пусто, если текста нет или сбой."""
+# Подсказка блоку переводами соседей того же экрана. Выключена: проверено 2026-11-17 на E4B —
+# имена становятся одинаковыми, но модель начинает списывать у соседей: вместо абзаца колонки
+# подставила готовый заголовок, к колонке прилепила «Продолжение: страница 6» из соседнего
+# блока. На дневниках пользы нет. Может пригодиться с моделью побольше; сравнение —
+# tools/test_blocks.py --translate … --context.
+SCREEN_CONTEXT = False
+CONTEXT_MAX_CHARS = 1500     # сколько соседних переводов того же экрана давать блоку в подсказку
+
+
+def translate_block_image(b64_png: str, server: str, lang: str = "en", timeout_s: float = 20.0,
+                          context: list | None = None) -> str:
+    """Картинка одного блока -> русский перевод одним запросом. Пусто, если текста нет или сбой.
+    context — уже готовые переводы соседних блоков того же экрана: по ним модель понимает, что
+    перед ней (газета, дневник, подсказка к предмету), и пишет имена и род так же, как соседи."""
     src = _FS_LANG.get(lang, "English")
     system = (
         f"You translate on-screen video game text from {src} to Russian.\n"
-        "The image shows ONE piece of text cut from a game screen: a menu item, button, label, "
-        "item description, hint or a line of dialogue.\n"
+        "The image shows text cut from a game screen: a menu item, button, label, item description, "
+        "hint, a line of dialogue, or a passage of a note, letter or diary that may span several "
+        "lines and paragraphs.\n"
+        "Translate ALL the text in the image, from the first word to the last; keep a line break "
+        "between paragraphs.\n"
         "Reply with the Russian translation ONLY: no quotes, no notes, no original text.\n"
         "Translate EVERY word, including short labels in capitals (SALE, START, NEW).\n"
         "Leave unchanged only numbers and the keyboard key itself (ESC, Ctrl, Tab, a single letter); "
         "the word \"Key\" is translated: \"R Key\" -> \"Клавиша R\".\n"
         "If there is no readable text in the image, reply with a single dash: -"
     )
+    user_parts = []
+    if context:
+        # Системный промпт не меняется (лежит в кэше сервера), соседи идут в сообщение
+        user_parts.append({"type": "text", "text": (
+            "Other text on the same screen, already translated — for reference only, to understand "
+            "what this is and to keep names and the narrator's gender consistent. Do NOT translate or "
+            "repeat it:\n" + "\n".join(f"- {c}" for c in context)
+            + "\n\nTranslate only the text in this image:")})
+    user_parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_png}", "detail": "high"}})
     payload = {
         "messages": [
             {"role": "system", "content": system},
-            {"role": "user", "content": [
-                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_png}", "detail": "high"}}
-            ]},
+            {"role": "user", "content": user_parts},
         ],
         "temperature": 0.2,
-        "max_tokens": 200,
+        # Блок бывает целым абзацем дневника или письма (несколько сотен токенов по-русски);
+        # при 200 вторая половина абзаца молча пропадала
+        "max_tokens": 800,
         "cache_prompt": True,
         "stop": ["<|im_end|>", "<|im_start|>", "</s>", "<|eot_id|>", "<|end_of_text|>", "<end_of_turn>", "[/INST]"],
         "enable_thinking": False,
@@ -321,9 +350,40 @@ def translate_block_image(b64_png: str, server: str, lang: str = "en", timeout_s
     r = _FS_SESSION.post(server.rstrip("/") + "/v1/chat/completions", json=payload, timeout=timeout_s)
     if r.status_code != 200:
         raise RuntimeError(f"http {r.status_code}: {(r.text or '')[:120]}")
-    out = (r.json().get("choices", [{}])[0].get("message", {}).get("content") or "")
+    choice = r.json().get("choices", [{}])[0]
+    out = (choice.get("message", {}).get("content") or "")
+    if choice.get("finish_reason") == "length":
+        print(f"[FULLSCREEN] перевод блока обрезан лимитом ответа: …{out[-40:]!r}")
     out = _RE_FS_TAGS.sub("", out).strip().strip('"«»“”').strip()
+    # Маленькая модель изредка отвечает не по-русски, а по-японски или по-китайски
+    # (проверено на E4B: «Parker will be his mentor» -> «パーカーは彼を指導する»).
+    # Такой ответ — неудача: воркер переспросит блок (RETRY_PAUSE, до MAX_TRIES раз).
+    if lang not in ("ja", "ch_sim", "ko") and re.search(r"[぀-ヿ一-鿿가-힯]", out):
+        print(f"[FULLSCREEN] ответ не на русском, переспрошу: {out[:40]!r}")
+        return ""
+    # Модель могла повторить соседний перевод из подсказки — вырезаем его
+    for c in context or []:
+        if len(c) >= 25 and c in out and out.strip() != c.strip():
+            print(f"[FULLSCREEN] модель повторила соседний блок, вырезаю: {c[:40]!r}")
+            out = out.replace(c, "").strip()
     return "" if out in ("-", "—", "–", "") else out
+
+
+def drop_faded_layer(img):
+    """Светлый текст на тёмной полупрозрачной подложке, а сквозь неё просвечивает другой текст
+    (окно поверх списка): тусклое затемняем до чёрного, чтобы модель видела только передний
+    слой. Правило в промпте «переводи только передний план» E4B не слушала, а так фон просто
+    исчезает с картинки (проверено 2026-11-17 на записке поверх списка улик).
+    Только для тёмной подложки: на бумаге с тёмными буквами картинку не трогаем. Мерим не
+    яркость, а самый сильный цветовой канал — иначе пропал бы красный и зелёный текст."""
+    v = img.max(axis=2).astype(np.float32)
+    if float(np.median(v)) > 90:
+        return img                      # светлый фон — не наш случай
+    hi = float(np.percentile(v, 99.5))
+    if hi < 170:
+        return img                      # нет яркого переднего текста
+    k = np.clip((v - 0.5 * hi) / (0.3 * hi), 0.0, 1.0)
+    return (img.astype(np.float32) * k[..., None]).astype(np.uint8)
 
 
 def worth_translating(text: str, lang: str = "en") -> bool:
@@ -332,7 +392,11 @@ def worth_translating(text: str, lang: str = "en") -> bool:
     if lang in ("ja", "ch_sim", "ko"):
         if re.search(r"[぀-ヿ一-鿿가-힯]", t):
             return True
-    return len(re.findall(r"[A-Za-z]", t)) >= 2
+    # Букв должно быть хотя бы две и не меньше 40% от букв с цифрами: рукописную дату
+    # «3/16-4:45» EasyOCR читает как «3/1b-4:4S», и две «буквы» в ней — не текст
+    letters = len(re.findall(r"[A-Za-z]", t))
+    digits = len(re.findall(r"[0-9]", t))
+    return letters >= 2 and letters >= 0.4 * (letters + digits)
 
 
 class BlockTranslationTask(QRunnable):
@@ -353,14 +417,15 @@ class BlockTranslationTask(QRunnable):
         t0 = time.perf_counter()
         try:
             mode = ov.work_mode_idx  # 0=SOLO, 1=DUAL, 2=ONLINE
-            b64 = _bgr_to_png_b64(self.crop)
+            b64 = _bgr_to_png_b64(drop_faded_layer(self.crop))
             if mode == 2:
                 # ONLINE: модель только читает, переводит Google
                 en = extract_en_from_image(b64, ov.ocr_cfg_dual) or self.text
                 ru = online_adapter.translate_text(en) if en else ""
             else:
                 cfg = ov.ocr_cfg_dual if mode == 1 else ov.llm_cfg
-                ru = translate_block_image(b64, cfg.server, ov.source_lang, float(getattr(cfg, "timeout_s", 20.0)))
+                ru = translate_block_image(b64, cfg.server, ov.source_lang, float(getattr(cfg, "timeout_s", 20.0)),
+                                           context=wk.screen_context(self.rid))
         except Exception as e:
             print(f"[FULLSCREEN] блок {self.rid}: перевод не удался: {e}")
         wk._task_done(self.rid, self.gen, self.key, ru, (time.perf_counter() - t0) * 1000.0)
@@ -392,11 +457,15 @@ SAME_TEXT = 0.75        # похожесть, начиная с которой �
 DIFF_TEXT = 0.40        # ниже — текст точно другой, старый перевод прячем сразу
 MISS_LIMIT = 2          # сколько кадров подряд может не находиться блок без перевода
 LOST_KEEP_SEC = 1.5     # сколько секунд держим на экране перевод блока, который перестал находиться
-CHANGE_HITS = 2         # сколько кадров подряд должен продержаться "немного другой" текст
+CHANGE_HITS = 2         # сколько кадров подряд должен продержаться другой текст или другая высота
+STABLE_HITS = 2         # сколько кадров блок стоит без изменений, прежде чем уйти на перевод
 RETRY_SEC = 15.0        # запрос завис дольше этого — считаем потерянным и шлём заново
 RETRY_PAUSE = 3.0       # пауза перед повтором после неудачного ответа
 MAX_TRIES = 3
 MEMORY_MAX = 3000       # сколько переводов держать в памяти (оригинал -> перевод)
+# похожесть текста, при которой перевод берётся из памяти: рукописное «Standard Room»
+# EasyOCR читает то «Stondard Roon», то «Stendard Roon» (0.92 эти варианты не ловил)
+MEMORY_SIM = 0.85
 MOVE_DEADZONE_PX = 4    # рамки EasyOCR дрожат на пару пикселей — на такие сдвиги не реагируем
 FORCE_OCR_SEC = 2.0     # даже на неподвижной картинке перечитываем экран не реже
 
@@ -430,11 +499,19 @@ def group_lines(dets: list) -> list:
     списков, меню и таблиц — это главное требование: близкий, но разный по смыслу текст
     должен остаться раздельным.
 
-    1) По горизонтали: куски на одной строке с маленьким просветом (меньше 0.8 высоты) —
-       это одна строка, разрезанная посередине. У кнопок и вкладок просвет больше.
-    2) По вертикали: только перенос длинного абзаца — строки выровнены по левому краю, стоят
-       вплотную, одного размера, и верхняя не короче нижней. Списки по центру, сетки кнопок
-       и короткие пункты меню под это не подходят и остаются отдельными блоками.
+    1) По горизонтали — куски одной строки:
+       - просвет меньше 0.8 высоты — одна строка, разрезанная посередине;
+       - просвет до 2.2 высоты — тоже одна строка, если в соседних строках на месте этого
+         просвета стоит текст. Так собирается рукописный текст с широкими промежутками между
+         словами. У ряда кнопок и вкладок соседних строк нет, а между колонками газеты или
+         страницами книги в соседних строках тоже пусто — их не склеиваем.
+    2) По вертикали — только перенос абзаца: строки выровнены по левому краю, стоят вплотную,
+       одного размера, верхняя не короче нижней и длинная — не меньше 20 знаков и 6 высот.
+       Пункты меню, ячейки таблиц и списки слева короткие и остаются отдельными блоками.
+    3) Мелкие обрывки внутри собранного абзаца (слово, которое EasyOCR прочитал отдельной
+       рамкой другой высоты) — часть этого абзаца.
+    Модель получает картинку блока целиком, поэтому слова, которые EasyOCR пропустил внутри
+    абзаца, она дочитает сама — важно, чтобы рамка абзаца была целой.
     """
     def merged(a, b, sep=" "):
         x1, y1 = min(a['x'], b['x']), min(a['y'], b['y'])
@@ -444,23 +521,97 @@ def group_lines(dets: list) -> list:
                 'conf': min(a.get('conf', 1.0), b.get('conf', 1.0)),
                 'line_h': a.get('line_h', a['h']), 'lines': a.get('lines', 1) + (b.get('lines', 1) if sep == "\n" else 0)}
 
+    def cy(d):
+        return d['y'] + d['h'] / 2.0
+
+    items = [{**d, 'line_h': d['h'], 'lines': 1} for d in dets]
+
+    def covered(xs, d, h):
+        """Стоит ли над каждой точкой xs текст соседней строки (выше или ниже, до 2.5 высот)."""
+        near = [o for o in items if 0.6 * h < abs(cy(o) - cy(d)) < 2.5 * h and o['h'] < 2.0 * h]
+        return all(any(o['x'] < x < o['x'] + o['w'] for o in near) for x in xs)
+
+    def gutter(gx1, gx2, d, h):
+        """Промежуток между колонками: в соседних строках разрыв на том же месте. У рукописных
+        пропусков между словами разрывы соседних строк стоят где попало."""
+        mid = (gx1 + gx2) / 2.0
+        tol = 0.5 * h
+        near = [o for o in items if 0.6 * h < abs(cy(o) - cy(d)) < 4.0 * h and o['h'] < 2.0 * h]
+        breaks = 0
+        for o in near:
+            # строка выше/ниже обрывается там же, где этот кусок, и продолжается там же
+            end = o['x'] + o['w']
+            if gx1 - tol <= end < gx2:
+                if any(abs(cy(q) - cy(o)) < 0.5 * h and max(end, gx1) < q['x'] <= gx2 + tol for q in near):
+                    breaks += 1
+        return breaks >= 2
+
+    def joinable(a, b):
+        """a левее b: это куски одной строки?"""
+        h = min(a['h'], b['h'])
+        hm = max(a['h'], b['h'])
+        # у рукописного текста короткое слово без высоких букв («past») ниже соседних вдвое
+        if abs(cy(a) - cy(b)) >= 0.5 * h or hm > 2.0 * h:
+            return False
+        gx1, gx2 = a['x'] + a['w'], b['x']
+        gap = gx2 - gx1
+        if gap < -0.5 * h:
+            return False
+        if gap < 0.8 * h:
+            return True
+        # Промежуток между колонками газеты или страницами книги: в соседних строках разрыв на
+        # том же месте. Проверяем только широкие промежутки: у ячеек таблицы с одинаковым
+        # текстом («Standard Room» в каждой строке) промежутки между словами тоже стоят ровно
+        # друг под другом, и ячейка рвалась бы на «Стандарт» + «Комната».
+        if gutter(gx1, gx2, b, hm):
+            return False
+        # широкий промежуток рукописного текста: в соседних строках над ним текст
+        if gap < 2.2 * hm:
+            return covered([(gx1 + gx2) / 2.0], b, hm)
+        # слово, которое EasyOCR не прочитал: соседние строки идут сплошь над всем пропуском
+        if gap < 6.0 * hm:
+            return covered([gx1 + k * gap for k in (0.2, 0.5, 0.8)], b, hm)
+        return False
+
     # --- 1. куски одной строки ---
-    items = sorted(({**d, 'line_h': d['h'], 'lines': 1} for d in dets), key=lambda d: (d['y'] + d['h'] / 2.0, d['x']))
     lines = []
     for d in sorted(items, key=lambda d: d['x']):
-        best = None
-        for ln in lines:
-            h = min(ln['h'], d['h'])
-            same_row = abs((ln['y'] + ln['h'] / 2.0) - (d['y'] + d['h'] / 2.0)) < 0.5 * h
-            similar = max(ln['h'], d['h']) <= 1.6 * h
-            gap = d['x'] - (ln['x'] + ln['w'])
-            if same_row and similar and -0.5 * h <= gap < 0.8 * h:
-                best = ln
-                break
+        best = next((ln for ln in lines if joinable(ln, d)), None)
         if best is None:
             lines.append(d)
         else:
             lines[lines.index(best)] = merged(best, d)
+    # Второй проход по уже собранным кускам: мелкая рамка (цифра, «me») посередине строки
+    # могла начать свой кусок и разорвать строку на две
+    changed = True
+    while changed:
+        changed = False
+        lines.sort(key=lambda d: d['x'])
+        for i, a in enumerate(lines):
+            b = next((b for b in lines[i + 1:] if joinable(a, b)), None)
+            if b is not None:
+                lines.remove(b)
+                lines[i] = merged(a, b)
+                changed = True
+                break
+
+    def same_font(w1, t1, b):
+        """Сопоставима ли ширина буквы: шапка газеты и заголовок под ней одной высоты рамки,
+        но буквы у шапки втрое шире. Для коротких строк не судим."""
+        n1, n2 = len(t1.strip()), len(b['text'].strip())
+        if n1 < 8 or n2 < 8:
+            return True
+        r = (w1 / n1) / (b['w'] / n2)
+        return 1 / 1.5 <= r <= 1.5
+
+    def max_gap(upper_text, lh):
+        """Сколько пустого места может быть между строками одного абзаца. В тетради в линейку
+        и в дневниках строки идут через полторы-две высоты. Лишняя склейка почти безвредна
+        (два абзаца переведутся одним блоком), а лишний разрыв режет предложение пополам и
+        ломает перевод. Строка без точки в конце — предложение явно продолжается ниже."""
+        if re.search(r"[.!?…:;\"”»)]\s*$", upper_text or ""):
+            return 1.2 * lh
+        return 2.5 * lh
 
     # --- 2. перенос абзаца ---
     lines.sort(key=lambda d: (d['y'], d['x']))
@@ -472,19 +623,34 @@ def group_lines(dets: list) -> list:
         while True:
             lh = cur['line_h']
             nxt = None
-            for j, b in enumerate(lines):
-                if j in used or j == i or b is cur or b['y'] <= cur['y']:
-                    continue
+            last_w = cur.get('last_w', cur['w'])
+            last_t = cur.get('last_t', cur['text'])
+            max_w = cur.get('max_w', cur['w'])
+            # Смотрим только на ближайшую строку под абзацем (по горизонтали пересекается с ним):
+            # при широком допуске по высоте иначе можно перепрыгнуть через чужую строку
+            below = [(j, b) for j, b in enumerate(lines)
+                     if j not in used and j != i and b is not cur and b['y'] > cur['y']
+                     and b['y'] - (cur['y'] + cur['h']) >= -0.3 * lh
+                     and b['x'] < cur['x'] + cur['w'] and cur['x'] < b['x'] + b['w']]
+            below = sorted(below, key=lambda jb: jb[1]['y'])[:1]
+            for j, b in below:
                 gap = b['y'] - (cur['y'] + cur['h'])
-                last_w = cur.get('last_w', cur['w'])
                 d_left = abs(b['x'] - cur['x'])
                 # у списка по центру совпадают середины строк, а не левые края — это не абзац
                 d_mid = abs((b['x'] + b['w'] / 2.0) - (cur['x'] + last_w / 2.0))
-                if (d_left < 0.3 * lh and not d_mid < d_left     # общий левый край, и это не центровка
-                        and -0.3 * lh <= gap < 0.8 * lh          # строки вплотную
-                        and max(b['h'], lh) <= 1.3 * min(b['h'], lh)   # один размер шрифта
+                # (у центрованных строк разница ширин — два сдвига левого края; у строк почти
+                # одной ширины близки и левые края, и середины — это абзац)
+                centered = d_mid < d_left and abs(b['w'] - last_w) >= 1.5 * d_left
+                if (d_left < 0.4 * lh and not centered           # общий левый край, и это не центровка
+                        and -0.3 * lh <= gap < max_gap(last_t, lh)   # строки рядом (см. max_gap)
+                        and max(b['h'], lh) <= 1.5 * min(b['h'], lh)   # один размер шрифта
                         and last_w >= 0.75 * b['w']              # верхняя строка не короче нижней
-                        and last_w >= 6 * lh):                   # и достаточно длинная, чтобы быть перенесённой
+                        and same_font(last_w, last_t, b)         # и тем же шрифтом (шапка газеты — не абзац)
+                        and last_w >= 6 * lh                     # и достаточно длинная, чтобы быть перенесённой
+                        # пункт меню или ячейка таблицы короче 20 знаков; в абзаце от трёх строк
+                        # верхняя может быть и короче по тексту (EasyOCR пропустил в ней слова),
+                        # если по ширине она почти во весь абзац
+                        and (len(last_t) >= 20 or (cur['lines'] >= 3 and last_w >= 0.75 * max_w))):
                     nxt = j
                     break
             if nxt is None:
@@ -494,10 +660,200 @@ def group_lines(dets: list) -> list:
             cur = merged(cur, b, sep="\n")
             cur['line_h'] = lh
             cur['last_w'] = b['w']
+            cur['last_t'] = b['text']
+            cur['max_w'] = max(max_w, b['w'])
         out.append(cur)
+
+    # --- 3. обрывки внутри строки или абзаца ---
+    # Рамка, целиком лежащая внутри другой, заметно большей, — кусок того же текста
+    out.sort(key=lambda d: -d['w'] * d['h'])
+    keep = []
+    for d in out:
+        host = None
+        for k, p in enumerate(keep):
+            m = 0.3 * p['line_h']
+            if (p['w'] * p['h'] >= 2 * d['w'] * d['h']
+                    and p['x'] - m <= d['x'] and d['x'] + d['w'] <= p['x'] + p['w'] + m
+                    and p['y'] <= cy(d) <= p['y'] + p['h']):
+                host = k
+                break
+        if host is None:
+            keep.append(d)
+        else:
+            p = keep[host]
+            lh, n = p['line_h'], p['lines']
+            keep[host] = merged(p, d)
+            keep[host]['line_h'], keep[host]['lines'] = lh, n
+    out = sorted(keep, key=lambda d: (d['y'], d['x']))
     for d in out:
         d['text'] = d['text'].replace("\n", " ")
+        d.pop('last_w', None)
+        d.pop('last_t', None)
+        d.pop('max_w', None)
     return out
+
+
+def filter_overlapping_boxes(boxes: list) -> list:
+    """Из перекрывающихся рамок оставляет мелкие: крупная рамка, накрывшая мелкую больше чем
+    наполовину её площади, — это кусок, склеенный EasyOCR поверх уже найденной строки.
+    Раньше хватало 20%, и соседние строки крупного шрифта, чьи рамки чуть налезают друг на
+    друга хвостами букв (35%), выбрасывали друг друга: пропадала первая строка абзаца."""
+    keep = []
+    for b in sorted(boxes, key=lambda b: b['w'] * b['h']):
+        x, y, w, h = b['x'], b['y'], b['w'], b['h']
+        bad = False
+        for k in keep:
+            iw = min(x + w, k['x'] + k['w']) - max(x, k['x'])
+            ih = min(y + h, k['y'] + k['h']) - max(y, k['y'])
+            if iw > 0 and ih > 0 and iw * ih > k['w'] * k['h'] * 0.5:
+                bad = True
+                break
+        if not bad:
+            keep.append(b)
+    return keep
+
+
+# EasyOCR один на всю программу (на видеокарте), а читают его несколько потоков: диалоговые
+# области, области-документы, полноэкранный режим. Одновременный вызов одной сети из двух
+# потоков не гарантированно безопасен, поэтому чтение — по очереди.
+OCR_LOCK = threading.Lock()
+
+
+def _median(vals, default=20.0):
+    vals = sorted(vals)
+    return float(vals[len(vals) // 2]) if vals else default
+
+
+def _rows(items: list) -> list:
+    """Кладёт рамки в строки по высоте середины; строки сверху вниз, в строке — слева направо."""
+    rows = []
+    for d in sorted(items, key=lambda d: d['y'] + d['h'] / 2.0):
+        c = d['y'] + d['h'] / 2.0
+        if rows and abs(c - rows[-1][0]) < 0.5 * min(d['h'], rows[-1][1]):
+            rows[-1][2].append(d)
+        else:
+            rows.append([c, d['h'], [d]])
+    return [sorted(r[2], key=lambda d: d['x']) for r in rows]
+
+
+def _gaps(intervals: list) -> list:
+    """Пустые промежутки между отрезками [(начало, конец)] -> [(начало, конец)]."""
+    out, end = [], None
+    for a, b in sorted(intervals):
+        if end is not None and a > end:
+            out.append((end, a))
+        end = b if end is None else max(end, b)
+    return out
+
+
+def _leaf(items: list) -> dict:
+    x1 = min(d['x'] for d in items); y1 = min(d['y'] for d in items)
+    x2 = max(d['x'] + d['w'] for d in items); y2 = max(d['y'] + d['h'] for d in items)
+    rows = _rows(items)
+    return {'x': x1, 'y': y1, 'w': x2 - x1, 'h': y2 - y1,
+            'text': " ".join(d['text'] for r in rows for d in r),
+            'conf': min(d.get('conf', 1.0) for d in items),
+            'line_h': int(_median([d['h'] for d in items])), 'lines': len(rows)}
+
+
+def _xy_cut(items: list, out: list, mh: float) -> None:
+    """Режет набор рамок по самой широкой сплошной пустой полосе — вертикальной (корешок
+    книги, промежуток между колонками газеты) или горизонтальной (между записями дневника,
+    между заголовком и текстом), и так рекурсивно. Что не режется — один блок: целая колонка
+    или запись, которую модель переводит целиком, со смыслом.
+    mh — высота строки по всей области: у маленького куска своя медиана скачет (короткие
+    рукописные слова ниже длинных), и запись дробилась на строки."""
+    if len(items) == 1:
+        out.append(_leaf(items))
+        return
+    multi_row = len(_rows(items)) > 1
+    best = None          # (относительная ширина, ось, середина)
+    # Между абзацами строк — пустая строка (1.6 высоты и больше); межстрочный интервал
+    # в тетради в линейку доходит до высоты строки и абзац не режет.
+    for a, b in _gaps([(d['y'], d['y'] + d['h']) for d in items]):
+        if b - a >= 1.6 * mh:
+            best = max(best or (0,), ((b - a) / mh, 'y', (a + b) / 2.0))
+    # Вертикальная пустота через все строки — колонка. Внутри одной строки режем только
+    # совсем широкий просвет (надписи в разных концах строки), а не промежутки между словами.
+    need_x = 0.8 * mh if multi_row else 2.5 * mh
+    for a, b in _gaps([(d['x'], d['x'] + d['w']) for d in items]):
+        if b - a >= need_x:
+            best = max(best or (0,), ((b - a) / mh, 'x', (a + b) / 2.0))
+    if best is None:
+        out.append(_leaf(items))
+        return
+    _, axis, mid = best
+    if axis == 'y':
+        part1 = [d for d in items if d['y'] + d['h'] / 2.0 < mid]
+    else:
+        part1 = [d for d in items if d['x'] + d['w'] / 2.0 < mid]
+    part2 = [d for d in items if d not in part1]
+    if not part1 or not part2:
+        out.append(_leaf(items))
+        return
+    _xy_cut(part1, out, mh)
+    _xy_cut(part2, out, mh)
+
+
+def layout_blocks(dets: list) -> list:
+    """Блоки для области-документа: записки, дневники, газеты, таблицы.
+    Крупный текст (шапки, заголовки, даты дневника) сначала отделяется от основного — он
+    перекрывает колонки, и между ним и текстом часто нет пустой полосы. Его собирает обычная
+    склейка (group_lines), основной текст режется по пустому месту (_xy_cut)."""
+    if not dets:
+        return []
+    mh = _median([d['h'] for d in dets])
+    # 2 высоты строки: рукописная строка с длинными хвостами букв бывает выше обычной в 1.7
+    # раза, а шапка и заголовок газеты — втрое и больше
+    big = [d for d in dets if d['h'] >= 2.0 * mh]
+    body = [d for d in dets if d['h'] < 2.0 * mh]
+    out = group_lines(big) if big else []
+    if body:
+        _xy_cut(body, out, _median([d['h'] for d in body]))
+    # Слово, написанное крупнее соседних (в почерке бывает), попало в «крупный текст» и
+    # оказалось отдельной рамкой поверх абзаца — возвращаем его в абзац
+    out.sort(key=lambda d: -d['w'] * d['h'])
+    keep = []
+    for d in out:
+        cx, cy = d['x'] + d['w'] / 2.0, d['y'] + d['h'] / 2.0
+        host = next((k for k, p in enumerate(keep)
+                     if p['w'] * p['h'] >= 2 * d['w'] * d['h']
+                     and p['x'] <= cx <= p['x'] + p['w'] and p['y'] <= cy <= p['y'] + p['h']), None)
+        if host is None:
+            keep.append(d)
+        else:
+            p = keep[host]
+            p['text'] = p['text'] + " " + d['text']    # текст — только для узнавания блока, читает модель
+    return sorted(keep, key=lambda d: (d['y'], d['x']))
+
+
+def detect_blocks(img, reader, scale: float = 0.7, layout: bool = True) -> list:
+    """Кадр -> блоки текста [{'x','y','w','h','text',...}] в пикселях кадра.
+    Один и тот же код для полноэкранного режима, областей-документов и стенда tools/test_blocks.py."""
+    small = cv2.resize(img, (0, 0), fx=scale, fy=scale)
+    with OCR_LOCK:
+        results = reader.readtext(small, paragraph=False)
+    candidates = []
+    for bbox, text, conf in results:
+        # Уверенность EasyOCR в расшифровке не отсеиваем: нам нужна рамка, а текст прочитает
+        # модель по картинке. На рукописных страницах EasyOCR «не уверен» почти во всём
+        # (на дневнике с наклонным почерком отсев по 0.3 выбрасывал 46 рамок из 65), и строки
+        # пропадали целиком, хотя модель прочитала бы их без труда.
+        if not text.strip():
+            continue
+        if (bbox[2][0] - bbox[0][0]) < 15 or (bbox[2][1] - bbox[0][1]) < 10:     # мелочь
+            continue
+        tl, br = bbox[0], bbox[2]
+        candidates.append({
+            'x': int(tl[0] / scale), 'y': int(tl[1] / scale),
+            'w': int((br[0] - tl[0]) / scale), 'h': int((br[1] - tl[1]) / scale),
+            'text': text, 'conf': conf
+        })
+    # Сначала убираем перекрытия, потом собираем блоки резкой по пустому месту (целые колонки,
+    # записи, описания). layout=False — старая склейка строк, только для сравнения на стенде
+    # (tools/test_blocks.py --lines)
+    boxes = filter_overlapping_boxes(candidates)
+    return layout_blocks(boxes) if layout else group_lines(boxes)
 
 
 def match_regions(regions: dict, dets: list):
@@ -562,9 +918,12 @@ class FullscreenCaptureWorker(QThread):
     update_panel_gen = Signal(int, int)       # rid, generation (сброс текста)
     delete_panel = Signal(int)
 
-    def __init__(self, overlay):
+    def __init__(self, overlay, clip=None):
         super().__init__()
         self.overlay = overlay
+        # clip — для области-документа: функция, которая возвращает рамку области в физических
+        # пикселях экрана (x, y, w, h). Тогда текст ищется только внутри неё. Без clip — весь экран.
+        self.clip = clip
         self._stop = False
         # {id: {'rect': (x,y,w,h) в пикселях кадра, 'text', 'generation', 'state', ...}}
         self.active_regions = {}
@@ -604,26 +963,9 @@ class FullscreenCaptureWorker(QThread):
         reader = factory(self.overlay.source_lang)
         if not reader:
             return None
-        scale = 0.7
-        small = cv2.resize(img, (0, 0), fx=scale, fy=scale)
-        results = reader.readtext(small, paragraph=False)
-
-        candidates = []
-        for bbox, text, conf in results:
-            if conf < 0.3 or not text.strip():
-                continue
-            # Фильтр мелочи
-            if (bbox[2][0] - bbox[0][0]) < 15 or (bbox[2][1] - bbox[0][1]) < 10:
-                continue
-            tl, br = bbox[0], bbox[2]
-            candidates.append({
-                'x': int(tl[0] / scale), 'y': int(tl[1] / scale),
-                'w': int((br[0] - tl[0]) / scale), 'h': int((br[1] - tl[1]) / scale),
-                'text': text, 'conf': conf
-            })
-        # Фильтруем перекрытия (оставляем только мелкие/точные боксы), потом собираем
-        # разрезанные строки и перенесённые абзацы обратно в целые блоки
-        return group_lines(self._filter_overlapping_boxes(candidates))
+        # И полноэкранный режим, и область-документ режут по пустому месту: склейка строк правилами
+        # рвала описания предметов и абзацы посреди предложения (проверено 2026-11-17)
+        return detect_blocks(img, reader)
 
     # ---------- основной цикл ----------
 
@@ -643,6 +985,8 @@ class FullscreenCaptureWorker(QThread):
 
             # 1. Захват
             img, win_rect = _grab_full_window(hwnd)
+            if img is not None and self.clip is not None:
+                img, win_rect = self._crop_to_clip(img, win_rect)
             if img is None:
                 time.sleep(0.2)
                 continue
@@ -689,6 +1033,17 @@ class FullscreenCaptureWorker(QThread):
             if elapsed < delay:
                 time.sleep(delay - elapsed)
 
+    def _crop_to_clip(self, img, win_rect):
+        """Вырезает из снимка окна рамку области. Координаты блоков дальше считаются от угла
+        области, поэтому вместо прямоугольника окна возвращается прямоугольник области."""
+        cx, cy, cw, ch = self.clip()
+        left, top = win_rect[0], win_rect[1]
+        x1, y1 = max(0, cx - left), max(0, cy - top)
+        x2, y2 = min(img.shape[1], cx - left + cw), min(img.shape[0], cy - top + ch)
+        if x2 - x1 < 10 or y2 - y1 < 10:
+            return None, None          # область не на окне игры (окно свёрнуто или сдвинуто)
+        return img[y1:y2, x1:x2].copy(), (left + x1, top + y1, x2 - x1, y2 - y1)
+
     def _to_screen(self, rect, win_rect):
         """Пиксели кадра -> экранные координаты Qt (с учётом положения окна и масштаба Windows)."""
         left, top = win_rect[0], win_rect[1]
@@ -714,6 +1069,7 @@ class FullscreenCaptureWorker(QThread):
     def _reset_text(self, rid, rdata, text):
         """Текст блока сменился: старый перевод прячем, новый запросим после стабилизации."""
         rdata['text'] = text
+        rdata['ru'] = ""
         rdata['generation'] += 1
         rdata['hits'] = 0
         rdata['state'] = 'new'
@@ -727,6 +1083,18 @@ class FullscreenCaptureWorker(QThread):
 
         for rid, di in same:
             d, rdata = dets[di], self.active_regions[rid]
+            # Блок вырос или уменьшился на строку и больше — в нём другой текст, даже если похожесть
+            # высокая: под абзацем появился второй, и старый текст целиком входит в новый (похожесть
+            # 0.8). Без этого панелька растягивалась со старым переводом. По высоте, а не по тексту:
+            # EasyOCR дрожит в буквах, но строку из ничего не дорисует. Сравниваем с высотой, при
+            # которой блок ушёл на перевод, и только если новая держится CHANGE_HITS кадров подряд:
+            # на мерцающей картинке рамка прыгает на кадр, и блок переводился по кругу.
+            base_h = rdata.get('base_h', rdata['rect'][3])
+            if abs(d['h'] - base_h) >= 0.8 * max(1, rdata.get('line_h', d['h'])):
+                rdata['grow_hits'] = rdata.get('grow_hits', 0) + 1
+            else:
+                rdata['grow_hits'] = 0
+            grew = rdata['grow_hits'] >= CHANGE_HITS
             rdata['rect'] = (d['x'], d['y'], d['w'], d['h'])
             rdata['line_h'] = d.get('line_h', d['h'])
             rdata['missed'] = 0
@@ -734,6 +1102,10 @@ class FullscreenCaptureWorker(QThread):
             rdata['hits'] += 1
             rdata['alt_text'], rdata['alt_hits'] = "", 0
             self._emit_pos(rid, rdata, win_rect)
+            if grew and rdata['state'] != 'new':
+                print(f"[FULLSCREEN] блок сменил высоту — переведу заново: {d['text'][:30]}")
+                self._reset_text(rid, rdata, d['text'])
+                rdata['base_h'], rdata['grow_hits'] = d['h'], 0
 
         for rid, di in changed:
             d, rdata = dets[di], self.active_regions[rid]
@@ -742,14 +1114,13 @@ class FullscreenCaptureWorker(QThread):
             rdata['missed'] = 0
             rdata['seen_t'] = now
             self._emit_pos(rid, rdata, win_rect)
-            if _text_sim(d['text'], rdata['text']) < DIFF_TEXT:
-                # текст явно другой — старый перевод неуместен, прячем сразу
-                print(f"[FULLSCREEN] Content changed: {rdata['text'][:30]} → {d['text'][:30]}")
-                self._reset_text(rid, rdata, d['text'])
-            elif _text_sim(d['text'], rdata.get('alt_text', "")) >= SAME_TEXT:
-                # "немного другой" текст держится несколько кадров — это не дрожание OCR
+            # Другой текст засчитываем, только если он держится CHANGE_HITS кадров подряд. Раньше
+            # явно другой текст сбрасывал перевод с первого же кадра, и на мерцающей картинке или
+            # с графическими эффектами один кадр мусора от EasyOCR пересобирал перевод по кругу.
+            if _text_sim(d['text'], rdata.get('alt_text', "")) >= SAME_TEXT:
                 rdata['alt_hits'] += 1
                 if rdata['alt_hits'] >= CHANGE_HITS:
+                    print(f"[FULLSCREEN] Content changed: {rdata['text'][:30]} → {d['text'][:30]}")
                     self._reset_text(rid, rdata, d['text'])
             else:
                 rdata['alt_text'], rdata['alt_hits'] = d['text'], 1
@@ -792,12 +1163,17 @@ class FullscreenCaptureWorker(QThread):
                 rdata['state'] = 'new'
             if rdata['state'] != 'new':
                 continue
+            # Новый или сменившийся блок ждёт STABLE_HITS кадров без изменений: подсказка, которая
+            # проявляется плавно или дописывается, иначе уходила на перевод недочитанной
+            if rdata['hits'] < STABLE_HITS:
+                continue
             if not worth_translating(rdata['text'], lang):
                 rdata['state'] = 'skip'          # цифры, значки — переводить нечего
                 continue
             ru = self._memory_get(rdata['text'])
             if ru:
                 rdata['state'] = 'done'
+                rdata['ru'] = ru
                 self._mem_hits += 1
                 self.update_panel_text.emit(rid, ru, rdata['generation'])
                 continue
@@ -807,7 +1183,32 @@ class FullscreenCaptureWorker(QThread):
                 print(f"[FULLSCREEN] перевод не получен за {MAX_TRIES} попытки: {rdata['text'][:30]}")
                 rdata['state'] = 'failed'
                 continue
+            # Такой же текст уже переводится (семь ячеек «Standard Room» в таблице) — ждём его:
+            # перевод попадёт в память, и этот блок возьмёт его оттуда. Иначе все семь уходили
+            # на перевод разом и возвращались по-разному: «Стандартный номер», «Стандартная комната».
+            if any(o is not rdata and o['state'] == 'pending' and now - o['req_time'] < RETRY_SEC
+                   and _text_sim(o['text'], rdata['text']) >= MEMORY_SIM
+                   for o in self.active_regions.values()):
+                continue
             self._request(img, rid, rdata, now)
+
+    # ---------- контекст экрана ----------
+
+    def screen_context(self, rid) -> list:
+        """Готовые переводы остальных блоков, которые сейчас на экране, сверху вниз. Перелистнули
+        страницу — старые блоки исчезли, и их переводы ушли из подсказки сами."""
+        if not SCREEN_CONTEXT:
+            return []
+        others = [(r['rect'][1], r['rect'][0], r['ru']) for k, r in list(self.active_regions.items())
+                  if k != rid and r.get('state') == 'done' and r.get('ru') and not r.get('missed')]
+        out, size = [], 0
+        for _, _, ru in sorted(others):
+            t = " ".join(ru.split())
+            if size + len(t) > CONTEXT_MAX_CHARS:
+                break
+            out.append(t)
+            size += len(t)
+        return out
 
     # ---------- память переводов ----------
 
@@ -820,7 +1221,7 @@ class FullscreenCaptureWorker(QThread):
             return hit or ""
         # распознавание дрожит: ищем почти такой же текст той же длины
         for k, v in self.memory.items():
-            if abs(len(k) - len(key)) <= 2 and SequenceMatcher(None, k, key).ratio() >= 0.92:
+            if abs(len(k) - len(key)) <= 2 and SequenceMatcher(None, k, key).ratio() >= MEMORY_SIM:
                 return v
         return ""
 
@@ -837,6 +1238,7 @@ class FullscreenCaptureWorker(QThread):
             return
         rdata['state'] = 'pending'
         rdata['req_time'] = now
+        rdata['base_h'] = h          # высота, при которой ушёл на перевод (см. grow_hits в _track)
         rdata['tries'] += 1
         task = BlockTranslationTask(self, rid, rdata['generation'], _norm_text(rdata['text']), rdata['text'], crop.copy())
         # крупные блоки (диалог, описание) — первыми, мелкие подписи — потом
@@ -855,48 +1257,22 @@ class FullscreenCaptureWorker(QThread):
             return                                   # блок уже исчез или сменился
         if ru:
             rdata['state'] = 'done'
+            rdata['ru'] = ru
             self.update_panel_text.emit(rid, ru, gen)
         else:
             rdata['state'] = 'new'
             rdata['retry_at'] = time.time() + RETRY_PAUSE
 
-    def _filter_overlapping_boxes(self, boxes):
-        """
-        Удаляет боксы, которые перекрывают друг друга.
-        Оставляет самые маленькие (чтобы не склеивать строки).
-        """
-        # Сортируем по площади (сначала маленькие)
-        boxes.sort(key=lambda b: b['w'] * b['h'])
-
-        keep = []
-        for b in boxes:
-            x, y, w, h = b['x'], b['y'], b['w'], b['h']
-
-            is_bad = False
-            for k in keep:
-                kx, ky, kw, kh = k['x'], k['y'], k['w'], k['h']
-
-                # Пересечение
-                ix1 = max(x, kx); iy1 = max(y, ky)
-                ix2 = min(x+w, kx+kw); iy2 = min(y+h, ky+kh)
-                iw = max(0, ix2 - ix1); ih = max(0, iy2 - iy1)
-                intersection = iw * ih
-
-                # Если пересечение больше 20% от площади УЖЕ СОХРАНЕННОГО (маленького) бокса
-                # Значит текущий (b) - это какой-то большой кусок, накрывающий (k). Выкидываем (b).
-                if intersection > (kw * kh) * 0.2:
-                    is_bad = True
-                    break
-
-            if not is_bad:
-                keep.append(b)
-        return keep
 
 # ====================== Main Overlay Class ======================
 
 class FullscreenOverlay(QWidget):
-    def __init__(self, on_quit=None):
+    def __init__(self, on_quit=None, host_mode=False):
+        """host_mode — слой панелек для области-документа обычного режима: без своих горячих
+        клавиш (ими управляет основной оверлей) и на весь рабочий стол, как основной оверлей."""
         super().__init__()
+        self.host_mode = host_mode
+        self.clip = None                  # для host_mode: рамка области (см. FullscreenCaptureWorker)
         self.setWindowTitle("Fullscreen Translator (Plugin Mode)")
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
                             | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
@@ -933,20 +1309,25 @@ class FullscreenOverlay(QWidget):
         self.worker = None
         self._on_quit = on_quit
         
+        if host_mode:
+            # Панельки — самостоятельные окна с экранными координатами (TextPanel без родителя),
+            # поэтому сам слой показывать не нужно: он только держит панельки и обработчик.
+            return
+
         # Hotkey to exit
         QShortcut(QKeySequence("Esc"), self, activated=self.quit_app)
-        
+
         # Global Hotkeys
         self._hk = FullscreenHotkeyFilter(self)
         QApplication.instance().installNativeEventFilter(self._hk)
-        
+
         # Fullscreen geometry
         self.resize(QGuiApplication.primaryScreen().size())
         self.move(0, 0)
 
     def start_worker(self):
         if self.worker: return
-        self.worker = FullscreenCaptureWorker(self)
+        self.worker = FullscreenCaptureWorker(self, clip=self.clip)
         
         # Connect signals
         self.worker.create_panel.connect(self.on_create_panel)
@@ -966,6 +1347,8 @@ class FullscreenOverlay(QWidget):
             
     def showEvent(self, e):
         super().showEvent(e)
+        if self.host_mode:
+            return
         hwnd = int(self.winId())
         # Без Ctrl: его нажатие долетает до игры раньше, чем срабатывает комбинация,
         # и новелла успевает заскипать диалог. Alt текст не скипает.
@@ -976,16 +1359,22 @@ class FullscreenOverlay(QWidget):
             print("[HOTKEY] НЕ удалось зарегистрировать Alt+- (занята другим приложением?)")
 
     def closeEvent(self, e):
-        hwnd = int(self.winId())
-        UnregisterHotKey(hwnd, 101)
-        UnregisterHotKey(hwnd, 102)
+        if not self.host_mode:
+            hwnd = int(self.winId())
+            UnregisterHotKey(hwnd, 101)
+            UnregisterHotKey(hwnd, 102)
         self.stop_worker()
         for p in self.panels.values():
             p.close()
         super().closeEvent(e)
 
     def toggle_pause(self):
-        self.paused = not self.paused
+        self.set_paused(not self.paused)
+
+    def set_paused(self, paused: bool):
+        """Пауза: обработчик не читает экран, панельки спрятаны (они отдельные окна —
+        спрятать сам слой мало)."""
+        self.paused = paused
         for p in self.panels.values():
             p.setVisible(not self.paused and bool(p.text))
 
